@@ -64,8 +64,9 @@ class Controller:
             self.monitoring_active = active
             self.next_at = 0
             if not active:
-                self.machine = Endgame()
-                self.close_verify_pending = False
+                with self.lock:
+                    self.machine = Endgame()
+                    self.close_verify_pending = False
             elif self.busy:
                 # An earlier launch-verification screenshot may already be
                 # running. Its result predates activation, so force a fresh
@@ -85,8 +86,9 @@ class Controller:
             else:
                 self.storage.log_shutdown(game[0], "lobby countdown expired",
                                           "automatic closing disabled")
-                self.machine.phase = "REMINDER_ONLY"
-                self.machine.closed_at = now
+                with self.lock:
+                    self.machine.phase = "REMINDER_ONLY"
+                    self.machine.closed_at = now
 
         if self.close_verify_pending and not self.busy:
             self.close_verify_pending = False
@@ -176,6 +178,8 @@ class Controller:
 
             if self.monitoring_active:
                 with self.lock:
+                    if game != self.session:
+                        return
                     actions = self.machine.update(
                         state, confidence, time.time(),
                         prediction["p50"] if prediction else None
@@ -243,7 +247,8 @@ class Controller:
                 return
             if frame is None:
                 self.status["OCR status"] = "Final check failed: no frame"
-                self.machine.phase = "UNKNOWN_RETRY"
+                with self.lock:
+                    self.machine.phase = "UNKNOWN_RETRY"
                 self.next_at = time.time() + 3
                 return
 
