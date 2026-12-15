@@ -71,13 +71,15 @@ class Controller:
                 # capture as soon as that worker finishes.
                 self.force_capture_after_worker = True
 
-        self.machine.countdown = settings["countdown_seconds"]
-        due = self.machine.tick(now)
+        with self.lock:
+            self.machine.countdown = settings["countdown_seconds"]
+            due = self.machine.tick(now)
 
         if due == "verify_close":
             if settings["auto_close"]:
                 self.close_verify_pending = True
-                self.machine.phase = "CLOSE_VERIFY"
+                with self.lock:
+                    self.machine.phase = "CLOSE_VERIFY"
                 self.status["Enforcement"] = "Final close verification"
             else:
                 self.storage.log_shutdown(game[0], "lobby countdown expired",
@@ -204,10 +206,7 @@ class Controller:
             })
 
             completed_at = time.time()
-            if self.force_capture_after_worker and self.monitoring_active:
-                self.force_capture_after_worker = False
-                self.next_at = 0
-            elif self.monitoring_active:
+            if self.monitoring_active:
                 self.next_at = completed_at + interval
             elif self.verified is None and self.tries < 12:
                 self.next_at = completed_at + 5
@@ -219,6 +218,11 @@ class Controller:
             self.status["Enforcement"] = f"Error: {error}"
             self.next_at = time.time() + 5
         finally:
+            # Apply this even after an early return or capture exception.
+            # The completed screenshot may have started before the limit.
+            if self.force_capture_after_worker and self.monitoring_active:
+                self.force_capture_after_worker = False
+                self.next_at = 0
             self.busy = False
 
     def verify_close(self, game):
@@ -240,19 +244,24 @@ class Controller:
             if state in (State.LOBBY, State.QUEUE) and confidence >= self.machine.min_conf:
                 reason = f"final verified {state.name.lower()}"
                 requested = shutdown.request_close(game[0], reason, self.storage)
-                self.machine.phase = "CLOSED" if requested else "CLOSE_FAILED"
-                self.machine.closed_at = now
-                self.status["Enforcement"] = self.machine.phase
+                with self.lock:
+                    self.machine.phase = "CLOSED" if requested else "CLOSE_FAILED"
+                    self.machine.closed_at = now
+                    phase = self.machine.phase
+                self.status["Enforcement"] = phase
                 return
 
-            self.machine.update(state, confidence, now)
-            self.status["Enforcement"] = self.machine.phase
+            with self.lock:
+                self.machine.update(state, confidence, now)
+                phase = self.machine.phase
+            self.status["Enforcement"] = phase
             self.next_at = now + 3
 
         except Exception as error:
             self.status["OCR status"] = f"Final check error: {error}"
             self.status["Enforcement"] = "UNKNOWN_RETRY"
-            self.machine.phase = "UNKNOWN_RETRY"
+            with self.lock:
+                self.machine.phase = "UNKNOWN_RETRY"
             self.next_at = time.time() + 3
         finally:
             self.busy = False
