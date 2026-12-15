@@ -6,6 +6,7 @@ import time
 import cv2
 import pytesseract
 
+from debug_log import event, exception
 from tracker.models import Reading
 
 MIN_CONF = 0.6
@@ -13,7 +14,6 @@ for path in ("C:/Program Files/Tesseract-OCR/tesseract.exe",):
     if os.path.exists(path):
         pytesseract.pytesseract.tesseract_cmd = path
 
-# Normalized regions tuned against the supplied 16:9 VALORANT lobby capture.
 REGIONS = {
     "nav": (0.03, 0.0, 0.09, 0.08),
     "button": (0.40, 0.82, 0.56, 0.90),
@@ -29,26 +29,44 @@ REGIONS = {
 
 
 def read(frame, name, digits=False):
-    h, w = frame.shape[:2]
-    x0, y0, x1, y1 = REGIONS[name]
-    crop = frame[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]
-    if crop.size == 0:
-        return Reading("", 0.0, name, time.time())
-    img = cv2.cvtColor(crop, cv2.COLOR_BGRA2GRAY)
-    img = cv2.resize(img, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    img = cv2.threshold(img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
-    if img.mean() < 127:
-        img = 255 - img
-    config = "--psm 6" if name in ("banner", "center", "mode", "nav") else "--psm 7"
-    if digits:
-        config += " -c tessedit_char_whitelist=0123456789:"
-    data = pytesseract.image_to_data(img, config=config, output_type=pytesseract.Output.DICT)
-    words = [(text, float(confidence)) for text, confidence
-             in zip(data["text"], data["conf"])
-             if text.strip() and float(confidence) >= 0]
-    confidence = (sum(value for _, value in words) / len(words) / 100) if words else 0.0
-    return Reading(" ".join(text for text, _ in words).upper(),
-                   confidence, name, time.time())
+    started = time.perf_counter()
+    try:
+        h, w = frame.shape[:2]
+        x0, y0, x1, y1 = REGIONS[name]
+        crop = frame[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]
+        if crop.size == 0:
+            result = Reading("", 0.0, name, time.time())
+            event("ocr", "empty_region", level=30, region=name)
+            return result
+
+        img = cv2.cvtColor(crop, cv2.COLOR_BGRA2GRAY)
+        img = cv2.resize(img, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        img = cv2.threshold(img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+        if img.mean() < 127:
+            img = 255 - img
+
+        config = "--psm 6" if name in ("banner", "center", "mode", "nav") else "--psm 7"
+        if digits:
+            config += " -c tessedit_char_whitelist=0123456789:"
+        data = pytesseract.image_to_data(
+            img, config=config, output_type=pytesseract.Output.DICT
+        )
+        words = [(text, float(confidence))
+                 for text, confidence in zip(data["text"], data["conf"])
+                 if text.strip() and float(confidence) >= 0]
+        confidence = (sum(value for _, value in words) / len(words) / 100
+                      if words else 0.0)
+        result = Reading(" ".join(text for text, _ in words).upper(),
+                         confidence, name, time.time())
+
+        event("ocr", "region_read", region=name, value=result.value,
+              confidence=round(result.conf, 4), digits=digits,
+              duration_ms=round((time.perf_counter() - started) * 1000, 2))
+        return result
+
+    except Exception:
+        exception("ocr", f"region_read_failed_{name}")
+        raise
 
 
 def number(reading):
