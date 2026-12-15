@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from database.storage import DEFAULTS
+from debug_log import LOG_PATH, event, exception, open_log_file
 from enforcement.controller import KEYS, Controller
 from app import settings as winsettings, tray
 from notifications.messages import MESSAGES
@@ -27,7 +28,7 @@ class Dashboard:
         self.ctl = Controller(storage)
         self.game, self.last_scan, self.count = None, 0, 0
         root.title("VALORANT Session Monitor")
-        root.geometry("560x700")
+        root.geometry("560x730")
         root.protocol("WM_DELETE_WINDOW", self.hide)
         tabs = ttk.Notebook(root)
         tabs.pack(fill="both", expand=True, padx=8, pady=8)
@@ -41,8 +42,15 @@ class Dashboard:
             ttk.Label(home, text=name).grid(row=row, column=0, sticky="w", pady=5)
             self.status[name] = ttk.Label(home, font=("Segoe UI", 12, "bold"))
             self.status[name].grid(row=row, column=1, sticky="w", padx=20)
+
+        ttk.Button(home, text="Open debug log", command=self.open_debug_log).grid(
+            row=len(labels) + 1, column=0, pady=8, sticky="w"
+        )
         ttk.Button(home, text="Quit monitor", command=self.quit).grid(
-            row=len(labels) + 1, column=0, pady=16
+            row=len(labels) + 1, column=1, pady=8, sticky="w"
+        )
+        ttk.Label(home, text=f"Log: {LOG_PATH}", wraplength=500).grid(
+            row=len(labels) + 2, column=0, columnspan=2, sticky="w"
         )
 
         self.vars = {key: tk.IntVar() for key in (
@@ -96,6 +104,8 @@ class Dashboard:
 
         self.load(storage.settings())
         self.tray = tray.start(root, self.show, self.quit_now)
+        event("dashboard", "initialized", log_path=str(LOG_PATH),
+              tray_available=bool(self.tray))
         self.poll()
 
     def load(self, settings):
@@ -120,6 +130,7 @@ class Dashboard:
                 or values["limit_minutes"] < 1
                 or values["repeat_minutes"] < 1
                 or values["countdown_seconds"] < 5):
+            event("dashboard", "invalid_settings_rejected", level=30)
             messagebox.showerror(
                 "Invalid settings",
                 "Enter a positive duration and repeat interval."
@@ -127,10 +138,11 @@ class Dashboard:
             return
 
         self.storage.save(values)
+        event("dashboard", "settings_saved", **values)
         try:
             winsettings.set_startup(bool(values["startup"]))
         except Exception:
-            pass
+            exception("dashboard", "startup_setting_failed")
         self.refresh()
 
     def reset(self):
@@ -168,8 +180,12 @@ class Dashboard:
         try:
             self.count += 1
             if time.time() - self.last_scan >= 4:
+                previous = self.game
                 self.game = find_game()
                 self.last_scan = time.time()
+                if self.game != previous:
+                    event("dashboard", "game_process_changed",
+                          previous=previous, current=self.game)
             self.refresh()
 
             if self.count % 30 == 1:
@@ -179,36 +195,50 @@ class Dashboard:
                     self.log.insert("", "end",
                                     values=(stamp, clock(last - started)))
 
-        except Exception as error:
-            self.status["Game"].config(text=f"Error: {error}")
+        except Exception:
+            exception("dashboard", "poll_failed")
+            self.status["Game"].config(text="Error — open debug log")
 
         self.root.after(POLL_MS, self.poll)
 
     def notify(self, sound, text=None):
+        message = text or random.choice(MESSAGES)
+        event("notification", "shown", message=message, sound=bool(sound))
         popup = tk.Toplevel(self.root)
         popup.title("Session reminder")
         popup.attributes("-topmost", True)
         x = popup.winfo_screenwidth() - 340
         y = popup.winfo_screenheight() - 180
         popup.geometry(f"320x100+{x}+{y}")
-        ttk.Label(popup, text=text or random.choice(MESSAGES),
-                  wraplength=290, padding=14).pack()
+        ttk.Label(popup, text=message, wraplength=290, padding=14).pack()
         popup.after(12000, popup.destroy)
         if sound:
             popup.bell()
 
+    def open_debug_log(self):
+        try:
+            event("dashboard", "debug_log_opened")
+            open_log_file()
+        except Exception:
+            exception("dashboard", "open_debug_log_failed")
+            messagebox.showerror("Debug log", f"Could not open log file:\n{LOG_PATH}")
+
     def quit(self):
         if messagebox.askyesno("Quit", "Stop monitoring and close the app?"):
+            event("dashboard", "quit_confirmed")
             self.quit_now()
 
     def hide(self):
+        event("dashboard", "window_hidden")
         self.root.withdraw() if self.tray else self.root.iconify()
 
     def show(self):
+        event("dashboard", "window_restored")
         self.root.deiconify()
         self.root.lift()
 
     def quit_now(self):
+        event("dashboard", "quit_now")
         if self.tray:
             self.tray.stop()
         self.root.destroy()
