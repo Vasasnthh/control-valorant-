@@ -27,7 +27,7 @@ class Dashboard:
         self.ctl = Controller(storage)
         self.game, self.last_scan, self.count = None, 0, 0
         root.title("VALORANT Session Monitor")
-        root.geometry("520x640")
+        root.geometry("560x700")
         root.protocol("WM_DELETE_WINDOW", self.hide)
         tabs = ttk.Notebook(root)
         tabs.pack(fill="both", expand=True, padx=8, pady=8)
@@ -36,39 +36,64 @@ class Dashboard:
             tabs.add(frame, text=name)
 
         self.status = {}
-        for row, name in enumerate(("Game", "Session", "Limit", "Remaining", "Reminders") + KEYS):
-            ttk.Label(home, text=name).grid(row=row, column=0, sticky="w", pady=6)
-            self.status[name] = ttk.Label(home, font=("Segoe UI", 14, "bold"))
-            self.status[name].grid(row=row, column=1, sticky="w", padx=24)
-        ttk.Button(home, text="Quit monitor", command=self.quit).grid(row=14, column=0, pady=20)
+        labels = ("Game", "Session", "Limit", "Remaining", "Reminders") + KEYS
+        for row, name in enumerate(labels):
+            ttk.Label(home, text=name).grid(row=row, column=0, sticky="w", pady=5)
+            self.status[name] = ttk.Label(home, font=("Segoe UI", 12, "bold"))
+            self.status[name].grid(row=row, column=1, sticky="w", padx=20)
+        ttk.Button(home, text="Quit monitor", command=self.quit).grid(
+            row=len(labels) + 1, column=0, pady=16
+        )
 
-        self.vars = {key: tk.IntVar() for key in ("hours", "minutes", "repeat_minutes",
-                                                  "monitoring", "notifications", "sound", "auto_close",
-                                                  "countdown_seconds", "startup")}
+        self.vars = {key: tk.IntVar() for key in (
+            "hours", "minutes", "repeat_minutes", "monitoring",
+            "notifications", "sound", "auto_close", "countdown_seconds", "startup"
+        )}
         ttk.Label(config, text="Preset (hours)").grid(row=0, column=0, sticky="w")
-        preset = ttk.Combobox(config, values=[1, 2, 3, 4, 5, 6], state="readonly", width=6)
+        preset = ttk.Combobox(config, values=[1, 2, 3, 4, 5, 6],
+                              state="readonly", width=6)
         preset.grid(row=0, column=1, sticky="w")
-        preset.bind("<<ComboboxSelected>>", lambda _: (self.vars["hours"].set(int(preset.get())),
-                                                       self.vars["minutes"].set(0)))
-        fields = (("Custom hours", "hours", 0, 23), ("Custom minutes", "minutes", 0, 59),
-                  ("Repeat reminder (minutes)", "repeat_minutes", 1, 180),
-                  ("Lobby countdown (seconds)", "countdown_seconds", 5, 300))
+        preset.bind("<<ComboboxSelected>>", lambda _: (
+            self.vars["hours"].set(int(preset.get())),
+            self.vars["minutes"].set(0)
+        ))
+
+        fields = (
+            ("Custom hours", "hours", 0, 23),
+            ("Custom minutes", "minutes", 0, 59),
+            ("Repeat reminder (minutes)", "repeat_minutes", 1, 180),
+            ("Lobby countdown (seconds)", "countdown_seconds", 5, 300)
+        )
         for row, (label, key, low, high) in enumerate(fields, 1):
             ttk.Label(config, text=label).grid(row=row, column=0, sticky="w", pady=4)
-            ttk.Spinbox(config, from_=low, to=high, textvariable=self.vars[key], width=8).grid(
-                row=row, column=1, sticky="w")
-        checks = (("Enable session monitoring", "monitoring"),
-                  ("Enable notifications", "notifications"), ("Notification sound", "sound"),
-                  ("Close VALORANT automatically", "auto_close"), ("Start with Windows", "startup"))
-        for row, (label, key) in enumerate(checks, 5):
-            ttk.Checkbutton(config, text=label, variable=self.vars[key]).grid(row=row, column=0, sticky="w")
-        ttk.Button(config, text="Save Settings", command=self.save).grid(row=10, column=0, pady=12)
-        ttk.Button(config, text="Reset to Default", command=self.reset).grid(row=10, column=1)
+            ttk.Spinbox(config, from_=low, to=high, textvariable=self.vars[key],
+                        width=8).grid(row=row, column=1, sticky="w")
 
-        self.log = ttk.Treeview(past, columns=("start", "length"), show="headings")
+        checks = (
+            ("Enable session monitoring", "monitoring"),
+            ("Enable notifications", "notifications"),
+            ("Notification sound", "sound"),
+            ("Close VALORANT automatically", "auto_close"),
+            ("Start with Windows", "startup")
+        )
+        for row, (label, key) in enumerate(checks, 5):
+            ttk.Checkbutton(config, text=label, variable=self.vars[key]).grid(
+                row=row, column=0, sticky="w"
+            )
+
+        ttk.Button(config, text="Save Settings", command=self.save).grid(
+            row=10, column=0, pady=12
+        )
+        ttk.Button(config, text="Reset to Default", command=self.reset).grid(
+            row=10, column=1
+        )
+
+        self.log = ttk.Treeview(past, columns=("start", "length"),
+                                show="headings")
         self.log.heading("start", text="Started")
         self.log.heading("length", text="Duration")
         self.log.pack(fill="both", expand=True)
+
         self.load(storage.settings())
         self.tray = tray.start(root, self.show, self.quit_now)
         self.poll()
@@ -77,21 +102,30 @@ class Dashboard:
         hours, minutes = divmod(settings["limit_minutes"], 60)
         self.vars["hours"].set(hours)
         self.vars["minutes"].set(minutes)
-        for key in ("repeat_minutes", "monitoring", "notifications", "sound", "auto_close",
-                    "countdown_seconds", "startup"):
+        for key in ("repeat_minutes", "monitoring", "notifications", "sound",
+                    "auto_close", "countdown_seconds", "startup"):
             self.vars[key].set(settings[key])
 
     def save(self):
         try:
-            values = {key: var.get() for key, var in self.vars.items()}
+            values = {key: variable.get() for key, variable in self.vars.items()}
         except tk.TclError:
             values = None
+
         if values:
             hours, minutes = values.pop("hours"), values.pop("minutes")
             values["limit_minutes"] = hours * 60 + minutes
-        if not values or hours < 0 or not 0 <= minutes < 60 or values["limit_minutes"] < 1 or values["repeat_minutes"] < 1 or values["countdown_seconds"] < 5:
-            messagebox.showerror("Invalid settings", "Enter a positive duration and repeat interval.")
+
+        if (not values or hours < 0 or not 0 <= minutes < 60
+                or values["limit_minutes"] < 1
+                or values["repeat_minutes"] < 1
+                or values["countdown_seconds"] < 5):
+            messagebox.showerror(
+                "Invalid settings",
+                "Enter a positive duration and repeat interval."
+            )
             return
+
         self.storage.save(values)
         try:
             winsettings.set_startup(bool(values["startup"]))
@@ -108,18 +142,25 @@ class Dashboard:
         due = self.timer.tick(self.game, now)
         settings = self.storage.settings()
         limit = settings["limit_minutes"] * 60
-        values = {"Game": "Running" if self.game else "Not detected",
-                  "Session": clock(self.timer.elapsed(now)), "Limit": clock(limit),
-                  "Remaining": clock(max(0, limit - self.timer.elapsed(now))),
-                  "Reminders": "On" if settings["monitoring"] and settings["notifications"] else "Off"}
+        elapsed = self.timer.elapsed(now)
+
+        values = {
+            "Game": "Running" if self.game else "Not detected",
+            "Session": clock(elapsed),
+            "Limit": clock(limit),
+            "Remaining": clock(max(0, limit - elapsed)),
+            "Reminders": "On" if settings["monitoring"] and settings["notifications"] else "Off"
+        }
         for key, value in values.items():
             self.status[key].config(text=value)
-        over = bool(settings["monitoring"] and self.timer.elapsed(now) >= limit)
+
+        over = bool(settings["monitoring"] and elapsed >= limit)
         self.ctl.step(self.game, now, settings, over)
         for key, value in self.ctl.status.items():
             self.status[key].config(text=value)
-        for text in self.ctl.drain():
-            self.notify(settings["sound"], text)
+
+        for message in self.ctl.drain():
+            self.notify(settings["sound"], message)
         if due:
             self.notify(settings["sound"])
 
@@ -130,22 +171,28 @@ class Dashboard:
                 self.game = find_game()
                 self.last_scan = time.time()
             self.refresh()
+
             if self.count % 30 == 1:
                 self.log.delete(*self.log.get_children())
                 for started, last, _ in self.storage.history():
                     stamp = time.strftime("%d %b %Y %H:%M", time.localtime(started))
-                    self.log.insert("", "end", values=(stamp, clock(last - started)))
+                    self.log.insert("", "end",
+                                    values=(stamp, clock(last - started)))
+
         except Exception as error:
             self.status["Game"].config(text=f"Error: {error}")
+
         self.root.after(POLL_MS, self.poll)
 
     def notify(self, sound, text=None):
         popup = tk.Toplevel(self.root)
         popup.title("Session reminder")
         popup.attributes("-topmost", True)
-        x, y = popup.winfo_screenwidth() - 340, popup.winfo_screenheight() - 180
+        x = popup.winfo_screenwidth() - 340
+        y = popup.winfo_screenheight() - 180
         popup.geometry(f"320x100+{x}+{y}")
-        ttk.Label(popup, text=text or random.choice(MESSAGES), wraplength=290, padding=14).pack()
+        ttk.Label(popup, text=text or random.choice(MESSAGES),
+                  wraplength=290, padding=14).pack()
         popup.after(12000, popup.destroy)
         if sound:
             popup.bell()
