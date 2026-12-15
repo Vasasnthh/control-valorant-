@@ -7,12 +7,13 @@ IN_MATCH = {State.LOADING, State.MATCH_FOUND, State.BUY_PHASE, State.ACTIVE_ROUN
             State.ROUND_END, State.OVERTIME}
 
 
-def classify(r):
+def classify(readings):
     def ok(name, *words):
-        return name in r and r[name].conf >= MIN_CONF and any(w in r[name].value for w in words)
+        return (name in readings and readings[name].conf >= MIN_CONF
+                and any(word in readings[name].value for word in words))
 
-    def conf(*names):
-        return min((r[n].conf for n in names if n in r), default=0.0)
+    def confidence(*names):
+        return min((readings[name].conf for name in names if name in readings), default=0.0)
 
     rules = (
         ("banner", ("OVERTIME", "SUDDEN DEATH"), State.OVERTIME),
@@ -26,12 +27,25 @@ def classify(r):
     )
     for name, words, state in rules:
         if ok(name, *words):
-            return state, conf(name)
-    if ok("nav", "PLAY") and ok("button", "FIND MATCH", "START"):
-        return State.LOBBY, conf("nav", "button")
+            return state, confidence(name)
+
+    # FIND MATCH is the distinctive bottom-center lobby CTA in the supplied
+    # PC screenshot. Requiring an unrelated top navigation label caused
+    # valid lobby screenshots to fall through to UNKNOWN.
+    if ok("button", "FIND MATCH"):
+        return State.LOBBY, confidence("button")
+
+    if ok("nav", "PLAY") and ok("button", "START"):
+        return State.LOBBY, confidence("nav", "button")
+
     if ok("nav", "STORE", "CAREER", "COLLECTION", "PROFILE", "PLAY"):
-        return State.MAIN_MENU, conf("nav")
-    if all(k in r and r[k].conf >= MIN_CONF for k in ("timer", "score_a", "score_b")) \
-            and ":" in r["timer"].value and r["score_a"].value.isdigit() and r["score_b"].value.isdigit():
-        return State.ACTIVE_ROUND, conf("timer", "score_a", "score_b")
+        return State.MAIN_MENU, confidence("nav")
+
+    if (all(name in readings and readings[name].conf >= MIN_CONF
+            for name in ("timer", "score_a", "score_b"))
+            and ":" in readings["timer"].value
+            and readings["score_a"].value.isdigit()
+            and readings["score_b"].value.isdigit()):
+        return State.ACTIVE_ROUND, confidence("timer", "score_a", "score_b")
+
     return State.UNKNOWN, 0.0
