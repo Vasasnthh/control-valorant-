@@ -25,16 +25,25 @@ class LogicTests(unittest.TestCase):
         self.assertTrue(RULES["SPIKE RUSH"].done(4, 2))
         self.assertFalse(RULES["COMPETITIVE"].done(13, 12))
 
+    def test_terminal_score_has_zero_remaining_estimate(self):
+        result = estimate("COMPETITIVE", 13, 11, State.ACTIVE_ROUND,
+                          40, 0.95, DurationModel())
+        self.assertEqual((result["p10"], result["p50"], result["p90"]), (0, 0, 0))
+
     def test_rules_and_estimate(self):
-        est = estimate("COMPETITIVE", 12, 11, State.BUY_PHASE,
-                       30, 0.9, DurationModel())
-        self.assertTrue(est["p10"] <= est["p50"] <= est["p90"])
-        self.assertGreater(est["ot"], 0.2)
+        result = estimate("COMPETITIVE", 12, 11, State.BUY_PHASE,
+                          30, 0.9, DurationModel())
+        self.assertTrue(result["p10"] <= result["p50"] <= result["p90"])
+        self.assertGreater(result["ot"], 0.2)
 
     def test_classifier(self):
         self.assertEqual(
-            classify({"nav": rd("PLAY"), "button": rd("FIND MATCH")})[0],
+            classify({"button": rd("FIND MATCH")})[0],
             State.LOBBY
+        )
+        self.assertEqual(
+            classify({"button": rd("CANCEL SEARCHING")})[0],
+            State.QUEUE
         )
         self.assertEqual(classify({"banner": rd("ROUND 1 BUY PHASE")})[0],
                          State.BUY_PHASE)
