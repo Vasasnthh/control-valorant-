@@ -37,20 +37,27 @@ class LogicTests(unittest.TestCase):
         self.assertGreater(result["ot"], 0.2)
 
     def test_classifier(self):
-        self.assertEqual(
-            classify({"button": rd("FIND MATCH")})[0],
-            State.LOBBY
-        )
-        self.assertEqual(
-            classify({"button": rd("CANCEL SEARCHING")})[0],
-            State.QUEUE
-        )
+        self.assertEqual(classify({"button": rd("FIND MATCH")})[0], State.LOBBY)
+        self.assertEqual(classify({"button": rd("CANCEL SEARCHING")})[0], State.QUEUE)
         self.assertEqual(classify({"banner": rd("ROUND 1 BUY PHASE")})[0],
                          State.BUY_PHASE)
-        self.assertEqual(
-            classify({"nav": rd("PLAY", 0.3), "button": rd("FIND MATCH", 0.3)})[0],
-            State.UNKNOWN
-        )
+        self.assertEqual(classify({"nav": rd("PLAY", 0.3),
+                                   "button": rd("FIND MATCH", 0.3)})[0],
+                         State.UNKNOWN)
+
+    def test_vanguard_error_screen_is_distinct(self):
+        state, confidence = classify({
+            "center": rd("ERROR VANGUARD ANTI-CHEAT HAS NOT BEEN INITIALIZED ERROR CODE VAN 128")
+        })
+        self.assertEqual(state, State.VANGUARD_ERROR)
+        self.assertGreater(confidence, 0.8)
+
+    def test_vanguard_error_never_starts_lobby_countdown(self):
+        machine = Endgame(30)
+        actions = machine.update(State.VANGUARD_ERROR, 0.95, 100)
+        self.assertEqual(actions, [])
+        self.assertIsNone(machine.deadline)
+        self.assertNotEqual(machine.phase, "CLOSE_PENDING")
 
     def test_enforcement(self):
         machine = Endgame(30)
