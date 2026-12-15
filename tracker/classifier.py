@@ -1,4 +1,5 @@
 """Game-state classification from OCR readings. Uncertain input gives UNKNOWN."""
+from debug_log import event
 from tracker.models import State
 
 MIN_CONF = 0.6
@@ -16,6 +17,8 @@ def classify(readings):
         return min((readings[name].conf for name in names if name in readings), default=0.0)
 
     rules = (
+        ("center", ("VAN 128", "VANGUARD ANTI-CHEAT", "NOT BEEN INITIALIZED"),
+         State.VANGUARD_ERROR),
         ("banner", ("OVERTIME", "SUDDEN DEATH"), State.OVERTIME),
         ("banner", ("BUY PHASE",), State.BUY_PHASE),
         ("banner", ("ROUND WON", "ROUND LOST", "ROUND WIN", "ROUND LOSS"), State.ROUND_END),
@@ -25,27 +28,40 @@ def classify(readings):
         ("center", ("LOADING",), State.LOADING),
         ("button", ("CANCEL", "SEARCHING"), State.QUEUE),
     )
+
+    result = (State.UNKNOWN, 0.0)
     for name, words, state in rules:
         if ok(name, *words):
-            return state, confidence(name)
+            result = (state, confidence(name))
+            break
 
-    # FIND MATCH is the distinctive bottom-center lobby CTA in the supplied
-    # PC screenshot. Requiring an unrelated top navigation label caused
-    # valid lobby screenshots to fall through to UNKNOWN.
-    if ok("button", "FIND MATCH"):
-        return State.LOBBY, confidence("button")
+    if result[0] == State.UNKNOWN and ok("button", "FIND MATCH"):
+        result = (State.LOBBY, confidence("button"))
 
-    if ok("nav", "PLAY") and ok("button", "START"):
-        return State.LOBBY, confidence("nav", "button")
+    if result[0] == State.UNKNOWN and ok("nav", "PLAY") and ok("button", "START"):
+        result = (State.LOBBY, confidence("nav", "button"))
 
-    if ok("nav", "STORE", "CAREER", "COLLECTION", "PROFILE", "PLAY"):
-        return State.MAIN_MENU, confidence("nav")
+    if result[0] == State.UNKNOWN and ok(
+        "nav", "STORE", "CAREER", "COLLECTION", "PROFILE", "PLAY"
+    ):
+        result = (State.MAIN_MENU, confidence("nav"))
 
-    if (all(name in readings and readings[name].conf >= MIN_CONF
+    if result[0] == State.UNKNOWN and (
+        all(name in readings and readings[name].conf >= MIN_CONF
             for name in ("timer", "score_a", "score_b"))
-            and ":" in readings["timer"].value
-            and readings["score_a"].value.isdigit()
-            and readings["score_b"].value.isdigit()):
-        return State.ACTIVE_ROUND, confidence("timer", "score_a", "score_b")
+        and ":" in readings["timer"].value
+        and readings["score_a"].value.isdigit()
+        and readings["score_b"].value.isdigit()
+    ):
+        result = (State.ACTIVE_ROUND, confidence("timer", "score_a", "score_b"))
 
-    return State.UNKNOWN, 0.0
+    event(
+        "classifier", "state_classified",
+        state=result[0].name, confidence=round(result[1], 4),
+        readings={name: {"value": reading.value, "confidence": round(reading.conf, 4)}
+                  for name, reading in readings.items()}
+    )
+    if result[0] == State.VANGUARD_ERROR:
+        event("vanguard", "error_screen_detected", level=40,
+              evidence=readings.get("center").value if readings.get("center") else "")
+    return result
