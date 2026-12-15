@@ -12,10 +12,6 @@ class Rule:
         if not self.overtime:
             return max(a, b) >= self.target
 
-        # Regulation can end as soon as a team reaches the target while
-        # the opponent is still below target - 1 (for example, 13-11).
-        # Once both teams have reached the overtime threshold, the winner
-        # must lead by two. A tied 15-15 or 16-16 score is not a final.
         if min(a, b) < self.target - 1:
             return max(a, b) >= self.target
         return abs(a - b) >= 2
@@ -26,20 +22,29 @@ RULES = {"COMPETITIVE": Rule(13, True), "UNRATED": Rule(13, False),
          "DEFAULT": Rule(13, False)}
 
 
-def first_round(state, timer, mode, dur, rng):
-    transition = dur.draw("transition", mode, rng)
+def first_round(state, timer, mode, duration_model, rng):
+    transition = duration_model.draw("transition", mode, rng)
     if state == State.BUY_PHASE:
-        return (timer or dur.base["buy"]) + dur.draw("active", mode, rng) + transition
+        return (timer or duration_model.base["buy"]) + duration_model.draw(
+            "active", mode, rng
+        ) + transition
     if state in (State.ACTIVE_ROUND, State.OVERTIME) and timer is not None:
         return timer + transition
     if state == State.ROUND_END:
         return transition
-    return sum(dur.draw(kind, mode, rng)
+    return sum(duration_model.draw(kind, mode, rng)
                for kind in ("buy", "active", "transition"))
 
 
 def estimate(mode, a, b, state, timer, confidence, duration_model, runs=300):
     rule = RULES.get(mode, RULES["DEFAULT"])
+
+    # If the scoreboard already satisfies the mode's terminal condition,
+    # the model must not simulate an extra round.
+    if rule.done(a, b):
+        return {"p10": 0, "p50": 0, "p90": 0, "ot": 0.0,
+                "confidence": confidence, "level": "high" if confidence >= 0.8 else "medium"}
+
     rng = random.Random()
     totals, overtime = [], 0
 
