@@ -25,6 +25,7 @@ class Controller:
         self.verified = None
         self.tries = 0
         self.monitoring_active = False
+        self.force_capture_after_worker = False
         self.close_verify_pending = False
         self.status = {key: "-" for key in KEYS}
         self.dur = DurationModel(storage.settings())
@@ -49,6 +50,7 @@ class Controller:
             self.verified = None
             self.tries = 0
             self.monitoring_active = False
+            self.force_capture_after_worker = False
             self.reset()
 
         if game is None:
@@ -57,18 +59,21 @@ class Controller:
             self.status["OCR status"] = "Waiting for VALORANT"
             return
 
-        # A threshold transition must trigger an immediate screenshot.
-        # This also prevents a pre-limit verification worker from leaving
-        # a stale one-hour deadline behind after it finishes.
         if active != self.monitoring_active:
             self.monitoring_active = active
             self.next_at = 0
             if not active:
                 self.machine = Endgame()
+                self.close_verify_pending = False
+            elif self.busy:
+                # An earlier launch-verification screenshot may already be
+                # running. Its result predates activation, so force a fresh
+                # capture as soon as that worker finishes.
+                self.force_capture_after_worker = True
 
         self.machine.countdown = settings["countdown_seconds"]
-
         due = self.machine.tick(now)
+
         if due == "verify_close":
             if settings["auto_close"]:
                 self.close_verify_pending = True
@@ -80,25 +85,28 @@ class Controller:
                 self.machine.phase = "REMINDER_ONLY"
                 self.machine.closed_at = now
 
-        # Never close from the old screenshot alone. Take one fresh capture
-        # immediately before asking Windows to close the game window.
         if self.close_verify_pending and not self.busy:
             self.close_verify_pending = False
             self.busy = True
+            self.status["OCR status"] = "Taking final confirmation screenshot"
             threading.Thread(target=self.verify_close, args=(game,), daemon=True).start()
             return
 
         want = active or (self.verified is None and self.tries < 12)
         if want and now >= self.next_at and not self.busy:
             self.busy = True
+            self.status["OCR status"] = "Capturing and reading screen"
             threading.Thread(target=self.work, args=(game, settings), daemon=True).start()
 
     def hud(self, readings):
         a = ocr.number(readings.get("score_a"))
         b = ocr.number(readings.get("score_b"))
-        if a is not None and b is not None:
+        if a is not None and b is not None and a >= 0 and b >= 0:
             old = self.score
-            if old is None or (a >= old[0] and b >= old[1] and a + b - sum(old) <= 2):
+            # Scores are monotonic across a match. A 60-second observation
+            # gap can contain more than two round wins, so do not reject a
+            # valid score simply because several rounds passed.
+            if old is None or (a >= old[0] and b >= old[1]):
                 self.score = (a, b)
         return ocr.clock(readings.get("timer"))
 
@@ -132,8 +140,6 @@ class Controller:
 
             readings, state, confidence, seconds, health, credits = self._read_state(frame)
 
-            # A failed launch verification remains retryable. Do not store
-            # False as a completed verification result.
             if self.verified is None and state != State.UNKNOWN:
                 self.verified = True
 
@@ -171,8 +177,7 @@ class Controller:
             if row != self.last_row:
                 self.last_row = row
                 self.storage.observe(state.name, confidence, self.score, seconds,
-                                     health, credits,
-                                     prediction and prediction["p50"])
+                                     health, credits, prediction and prediction["p50"])
 
             minutes = lambda value: f"{value // 60}m"
             read_label = f"{state.name} · {confidence:.0%}"
@@ -198,10 +203,11 @@ class Controller:
                     ("Before limit" if self.verified else "Verifying launch")
             })
 
-            # Use the current monitoring state, not the possibly stale value
-            # from when this background worker was started.
             completed_at = time.time()
-            if self.monitoring_active:
+            if self.force_capture_after_worker and self.monitoring_active:
+                self.force_capture_after_worker = False
+                self.next_at = 0
+            elif self.monitoring_active:
                 self.next_at = completed_at + interval
             elif self.verified is None and self.tries < 12:
                 self.next_at = completed_at + 5
@@ -216,7 +222,6 @@ class Controller:
             self.busy = False
 
     def verify_close(self, game):
-        """Re-capture the window immediately before requesting shutdown."""
         try:
             frame = capture.grab(game[0])
             if frame is None:
