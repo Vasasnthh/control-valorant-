@@ -12,39 +12,63 @@ def rd(text, conf=0.95):
 
 
 class LogicTests(unittest.TestCase):
-    def test_rules_and_estimate(self):
+    def test_competitive_regulation_and_overtime_rules(self):
+        rule = RULES["COMPETITIVE"]
+        self.assertTrue(rule.done(13, 11))
+        self.assertFalse(rule.done(13, 12))
+        self.assertTrue(rule.done(14, 12))
+        self.assertFalse(rule.done(15, 15))
+        self.assertFalse(rule.done(16, 16))
+        self.assertTrue(rule.done(16, 14))
+
+    def test_other_mode_rules(self):
         self.assertTrue(RULES["SPIKE RUSH"].done(4, 2))
         self.assertFalse(RULES["COMPETITIVE"].done(13, 12))
-        est = estimate("COMPETITIVE", 12, 11, State.BUY_PHASE, 30, 0.9, DurationModel())
+
+    def test_rules_and_estimate(self):
+        est = estimate("COMPETITIVE", 12, 11, State.BUY_PHASE,
+                       30, 0.9, DurationModel())
         self.assertTrue(est["p10"] <= est["p50"] <= est["p90"])
         self.assertGreater(est["ot"], 0.2)
 
     def test_classifier(self):
-        self.assertEqual(classify({"nav": rd("PLAY"), "button": rd("FIND MATCH")})[0], State.LOBBY)
-        self.assertEqual(classify({"banner": rd("ROUND 1 BUY PHASE")})[0], State.BUY_PHASE)
-        self.assertEqual(classify({"nav": rd("PLAY", 0.3), "button": rd("FIND MATCH", 0.3)})[0], State.UNKNOWN)
+        self.assertEqual(
+            classify({"nav": rd("PLAY"), "button": rd("FIND MATCH")})[0],
+            State.LOBBY
+        )
+        self.assertEqual(classify({"banner": rd("ROUND 1 BUY PHASE")})[0],
+                         State.BUY_PHASE)
+        self.assertEqual(
+            classify({"nav": rd("PLAY", 0.3), "button": rd("FIND MATCH", 0.3)})[0],
+            State.UNKNOWN
+        )
 
     def test_enforcement(self):
-        m = Endgame(30)
-        m.update(State.LOBBY, 0.9, 0)
-        self.assertEqual(m.update(State.LOBBY, 0.9, 3), ["lobby_notice"])
-        self.assertEqual(m.update(State.QUEUE, 0.9, 6), ["queue_notice"])
-        self.assertEqual(m.deadline, 33)
-        self.assertEqual(m.update(State.LOADING, 0.9, 9), ["cancel_close"])
-        self.assertIsNone(m.tick(40))
-        m.update(State.LOBBY, 0.9, 50)
-        m.update(State.LOBBY, 0.9, 53)
-        self.assertIsNone(m.tick(84))
-        self.assertEqual(m.phase, "UNKNOWN_RETRY")
-        m = Endgame(30)
-        m.update(State.LOBBY, 0.9, 0)
-        m.update(State.LOBBY, 0.9, 3)
-        m.update(State.LOBBY, 0.9, 32)
-        self.assertEqual(m.tick(34), "close")
-        m = Endgame(30)
-        for t in range(0, 20, 3):
-            m.update(State.LOBBY, 0.5, t)
-        self.assertIsNone(m.deadline)
+        machine = Endgame(30)
+        machine.update(State.LOBBY, 0.9, 0)
+        self.assertEqual(machine.update(State.LOBBY, 0.9, 3), ["lobby_notice"])
+        self.assertEqual(machine.update(State.QUEUE, 0.9, 6), ["queue_notice"])
+        self.assertEqual(machine.deadline, 33)
+        self.assertEqual(machine.update(State.LOADING, 0.9, 9), ["cancel_close"])
+        self.assertIsNone(machine.tick(40))
+
+        machine = Endgame(30)
+        machine.update(State.LOBBY, 0.9, 0)
+        machine.update(State.LOBBY, 0.9, 3)
+        self.assertIsNone(machine.tick(32))
+        self.assertEqual(machine.tick(34), "verify_close")
+        self.assertEqual(machine.phase, "CLOSE_VERIFY")
+
+        machine = Endgame(30)
+        machine.update(State.LOBBY, 0.9, 0)
+        machine.update(State.LOBBY, 0.9, 3)
+        self.assertIsNone(machine.tick(34))
+        self.assertEqual(machine.phase, "UNKNOWN_RETRY")
+
+        machine = Endgame(30)
+        for timestamp in range(0, 20, 3):
+            machine.update(State.LOBBY, 0.5, timestamp)
+        self.assertIsNone(machine.deadline)
 
 
 if __name__ == "__main__":
