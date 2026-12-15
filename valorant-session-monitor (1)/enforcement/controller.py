@@ -51,7 +51,8 @@ class Controller:
             self.tries = 0
             self.monitoring_active = False
             self.force_capture_after_worker = False
-            self.reset()
+            with self.lock:
+                self.reset()
 
         if game is None:
             self.monitoring_active = False
@@ -134,6 +135,11 @@ class Controller:
             frame = capture.grab(game[0])
             captured_at = time.time()
 
+            # Ignore work belonging to a game process that has already exited
+            # or been replaced by a new VALORANT process.
+            if game != self.session:
+                return
+
             if frame is None:
                 self.status["Last capture"] = time.strftime("%H:%M:%S", time.localtime(captured_at))
                 self.status["OCR status"] = "No frame (minimized, black or unavailable)"
@@ -141,6 +147,8 @@ class Controller:
                 return
 
             readings, state, confidence, seconds, health, credits = self._read_state(frame)
+            if game != self.session:
+                return
 
             if self.verified is None and state != State.UNKNOWN:
                 self.verified = True
@@ -162,6 +170,9 @@ class Controller:
                 state, self.score, RULES.get(self.mode, RULES["DEFAULT"]),
                 prediction, settings
             )
+
+            if game != self.session:
+                return
 
             if self.monitoring_active:
                 with self.lock:
@@ -228,6 +239,8 @@ class Controller:
     def verify_close(self, game):
         try:
             frame = capture.grab(game[0])
+            if game != self.session:
+                return
             if frame is None:
                 self.status["OCR status"] = "Final check failed: no frame"
                 self.machine.phase = "UNKNOWN_RETRY"
