@@ -12,19 +12,31 @@ from tracker.classifier import HUD_STATES, classify
 from tracker.models import State
 
 KEYS = ("Match state", "Score", "Round timer", "Interval", "Estimate", "Confidence",
-        "Last capture", "Enforcement")
+        "Last capture", "OCR status", "Enforcement")
 
 
 class Controller:
     def __init__(self, storage):
-        self.storage, self.lock, self.events, self.busy = storage, threading.Lock(), [], False
-        self.session, self.verified, self.tries = None, None, 0
-        self.status = {k: "-" for k in KEYS}
+        self.storage = storage
+        self.lock = threading.Lock()
+        self.events = []
+        self.busy = False
+        self.session = None
+        self.verified = None
+        self.tries = 0
+        self.monitoring_active = False
+        self.close_verify_pending = False
+        self.status = {key: "-" for key in KEYS}
         self.dur = DurationModel(storage.settings())
         self.reset()
 
     def reset(self):
-        self.machine, self.score, self.mode, self.next_at, self.last_row = Endgame(), None, "DEFAULT", 0, None
+        self.machine = Endgame()
+        self.score = None
+        self.mode = "DEFAULT"
+        self.next_at = 0
+        self.last_row = None
+        self.close_verify_pending = False
 
     def drain(self):
         with self.lock:
@@ -33,86 +45,209 @@ class Controller:
 
     def step(self, game, now, settings, active):
         if game != self.session:
-            self.session, self.verified, self.tries = game, None, 0
+            self.session = game
+            self.verified = None
+            self.tries = 0
+            self.monitoring_active = False
             self.reset()
+
         if game is None:
+            self.monitoring_active = False
             self.status["Enforcement"] = "Idle"
+            self.status["OCR status"] = "Waiting for VALORANT"
             return
-        if not active:
-            self.status["Enforcement"] = "Before limit" if self.verified is not None else "Verifying launch"
-            if self.machine.phase != "NORMAL_MONITORING":
+
+        # A threshold transition must trigger an immediate screenshot.
+        # This also prevents a pre-limit verification worker from leaving
+        # a stale one-hour deadline behind after it finishes.
+        if active != self.monitoring_active:
+            self.monitoring_active = active
+            self.next_at = 0
+            if not active:
                 self.machine = Endgame()
+
         self.machine.countdown = settings["countdown_seconds"]
-        with self.lock:
-            due = self.machine.tick(now)
-        if due:
+
+        due = self.machine.tick(now)
+        if due == "verify_close":
             if settings["auto_close"]:
-                shutdown.request_close(game[0], "lobby countdown expired", self.storage)
+                self.close_verify_pending = True
+                self.machine.phase = "CLOSE_VERIFY"
+                self.status["Enforcement"] = "Final close verification"
             else:
-                self.storage.log_shutdown(game[0], "lobby countdown expired", "auto close disabled")
+                self.storage.log_shutdown(game[0], "lobby countdown expired",
+                                          "automatic closing disabled")
+                self.machine.phase = "REMINDER_ONLY"
+                self.machine.closed_at = now
+
+        # Never close from the old screenshot alone. Take one fresh capture
+        # immediately before asking Windows to close the game window.
+        if self.close_verify_pending and not self.busy:
+            self.close_verify_pending = False
+            self.busy = True
+            threading.Thread(target=self.verify_close, args=(game,), daemon=True).start()
+            return
+
         want = active or (self.verified is None and self.tries < 12)
         if want and now >= self.next_at and not self.busy:
             self.busy = True
-            threading.Thread(target=self.work, args=(game, settings, active), daemon=True).start()
+            threading.Thread(target=self.work, args=(game, settings), daemon=True).start()
 
-    def hud(self, r):
-        a, b = ocr.number(r.get("score_a")), ocr.number(r.get("score_b"))
+    def hud(self, readings):
+        a = ocr.number(readings.get("score_a"))
+        b = ocr.number(readings.get("score_b"))
         if a is not None and b is not None:
             old = self.score
             if old is None or (a >= old[0] and b >= old[1] and a + b - sum(old) <= 2):
                 self.score = (a, b)
-        return ocr.clock(r.get("timer"))
+        return ocr.clock(readings.get("timer"))
 
-    def work(self, game, settings, active):
+    def _read_state(self, frame):
+        readings = {name: ocr.read(frame, name)
+                    for name in ("nav", "button", "banner", "center")}
+        state, confidence = classify(readings)
+        health = credits = None
+
+        if state in HUD_STATES:
+            for name in ("score_a", "score_b", "timer", "health", "credits"):
+                readings[name] = ocr.read(frame, name, digits=True)
+            state, confidence = classify(readings)
+            health = ocr.number(readings["health"])
+            credits = ocr.number(readings["credits"])
+
+        seconds = self.hud(readings) if state in HUD_STATES else None
+        return readings, state, confidence, seconds, health, credits
+
+    def work(self, game, settings):
         try:
             self.tries += 1
             frame = capture.grab(game[0])
+            captured_at = time.time()
+
             if frame is None:
-                self.next_at = time.time() + 5
-                self.status["Last capture"] = "no frame"
+                self.status["Last capture"] = time.strftime("%H:%M:%S", time.localtime(captured_at))
+                self.status["OCR status"] = "No frame (minimized, black or unavailable)"
+                self.next_at = captured_at + 5
                 return
-            r = {n: ocr.read(frame, n) for n in ("nav", "button", "banner", "center")}
-            state, conf = classify(r)
-            health = credits = None
-            if state in HUD_STATES:
-                for n in ("score_a", "score_b", "timer", "health", "credits"):
-                    r[n] = ocr.read(frame, n, digits=True)
-                state, conf = classify(r)
-                health, credits = ocr.number(r["health"]), ocr.number(r["credits"])
-            if self.verified is None:
-                self.verified = state != State.UNKNOWN
+
+            readings, state, confidence, seconds, health, credits = self._read_state(frame)
+
+            # A failed launch verification remains retryable. Do not store
+            # False as a completed verification result.
+            if self.verified is None and state != State.UNKNOWN:
+                self.verified = True
+
             if state == State.LOBBY:
-                mode = ocr.read(frame, "mode").value
-                self.mode = next((k for k in RULES if k in mode), self.mode)
-            if state in (State.LOBBY, State.LOADING, State.MATCH_FOUND, State.QUEUE):
+                mode_reading = ocr.read(frame, "mode")
+                mode_text = mode_reading.value if mode_reading.conf >= ocr.MIN_CONF else ""
+                self.mode = next((key for key in RULES if key in mode_text), self.mode)
+
+            if state in (State.LOBBY, State.QUEUE, State.LOADING, State.MATCH_FOUND):
                 self.score = None
-            secs = self.hud(r) if state in HUD_STATES else None
-            est = None
+
+            prediction = None
             if self.score and state in HUD_STATES and state != State.UNKNOWN:
-                est = estimate(self.mode, *self.score, state, secs, conf, self.dur)
-            interval = interval_for(state, self.score, RULES.get(self.mode, RULES["DEFAULT"]), est, settings)
-            if active:
+                prediction = estimate(self.mode, *self.score, state, seconds,
+                                      confidence, self.dur)
+
+            interval = interval_for(
+                state, self.score, RULES.get(self.mode, RULES["DEFAULT"]),
+                prediction, settings
+            )
+
+            if self.monitoring_active:
                 with self.lock:
-                    acts = self.machine.update(state, conf, time.time(), est["p50"] if est else None)
-                    for act in acts:
-                        text = QUEUE_MESSAGE if act == "queue_notice" else LOBBY_MESSAGE
-                        if act != "cancel_close":
-                            self.events.append(text.format(n=settings["countdown_seconds"]))
+                    actions = self.machine.update(
+                        state, confidence, time.time(),
+                        prediction["p50"] if prediction else None
+                    )
+                    for action in actions:
+                        if action == "cancel_close":
+                            continue
+                        message = QUEUE_MESSAGE if action == "queue_notice" else LOBBY_MESSAGE
+                        self.events.append(message.format(n=settings["countdown_seconds"]))
+
             row = (state.name, self.score)
             if row != self.last_row:
                 self.last_row = row
-                self.storage.observe(state.name, conf, self.score, secs, health, credits, est and est["p50"])
-            minutes = lambda s: f"{s // 60}m"
+                self.storage.observe(state.name, confidence, self.score, seconds,
+                                     health, credits,
+                                     prediction and prediction["p50"])
+
+            minutes = lambda value: f"{value // 60}m"
+            read_label = f"{state.name} · {confidence:.0%}"
+            if state == State.UNKNOWN:
+                read_label = f"Unclassified · {confidence:.0%}"
+            elif state in (State.LOBBY, State.QUEUE) and confidence < self.machine.min_conf:
+                read_label += " · below close threshold"
+
             self.status.update({
-                "Match state": state.name, "Score": "-" if not self.score else f"{self.score[0]} - {self.score[1]}",
-                "Round timer": "-" if secs is None else f"{secs // 60}:{secs % 60:02}", "Interval": f"{interval}s",
-                "Estimate": "-" if not est else f"{minutes(est['p10'])} to {minutes(est['p90'])} (P50 {minutes(est['p50'])})",
-                "Confidence": f"{conf:.0%}" + (f" {est['level']}, OT {est['ot']:.0%}" if est else ""),
-                "Last capture": time.strftime("%H:%M:%S"),
-                "Enforcement": self.machine.phase if active else "Before limit"})
-            self.next_at = time.time() + (interval if active else 3600)
+                "Match state": state.name,
+                "Score": "-" if not self.score else f"{self.score[0]} - {self.score[1]}",
+                "Round timer": "-" if seconds is None else f"{seconds // 60}:{seconds % 60:02}",
+                "Interval": f"{interval}s",
+                "Estimate": "-" if not prediction else
+                    f"{minutes(prediction['p10'])} to {minutes(prediction['p90'])} "
+                    f"(P50 {minutes(prediction['p50'])})",
+                "Confidence": "-" if not prediction else
+                    f"{prediction['confidence']:.0%} {prediction['level']}, "
+                    f"OT {prediction['ot']:.0%}",
+                "Last capture": time.strftime("%H:%M:%S", time.localtime(captured_at)),
+                "OCR status": read_label,
+                "Enforcement": self.machine.phase if self.monitoring_active else
+                    ("Before limit" if self.verified else "Verifying launch")
+            })
+
+            # Use the current monitoring state, not the possibly stale value
+            # from when this background worker was started.
+            completed_at = time.time()
+            if self.monitoring_active:
+                self.next_at = completed_at + interval
+            elif self.verified is None and self.tries < 12:
+                self.next_at = completed_at + 5
+            else:
+                self.next_at = completed_at + 3600
+
         except Exception as error:
+            self.status["OCR status"] = f"Error: {error}"
             self.status["Enforcement"] = f"Error: {error}"
-            self.next_at = time.time() + 10
+            self.next_at = time.time() + 5
+        finally:
+            self.busy = False
+
+    def verify_close(self, game):
+        """Re-capture the window immediately before requesting shutdown."""
+        try:
+            frame = capture.grab(game[0])
+            if frame is None:
+                self.status["OCR status"] = "Final check failed: no frame"
+                self.machine.phase = "UNKNOWN_RETRY"
+                self.next_at = time.time() + 3
+                return
+
+            readings = {name: ocr.read(frame, name)
+                        for name in ("nav", "button", "banner", "center")}
+            state, confidence = classify(readings)
+            now = time.time()
+            self.status["Last capture"] = time.strftime("%H:%M:%S", time.localtime(now))
+            self.status["OCR status"] = f"Final check: {state.name} · {confidence:.0%}"
+
+            if state in (State.LOBBY, State.QUEUE) and confidence >= self.machine.min_conf:
+                reason = f"final verified {state.name.lower()}"
+                requested = shutdown.request_close(game[0], reason, self.storage)
+                self.machine.phase = "CLOSED" if requested else "CLOSE_FAILED"
+                self.machine.closed_at = now
+                self.status["Enforcement"] = self.machine.phase
+                return
+
+            self.machine.update(state, confidence, now)
+            self.status["Enforcement"] = self.machine.phase
+            self.next_at = now + 3
+
+        except Exception as error:
+            self.status["OCR status"] = f"Final check error: {error}"
+            self.status["Enforcement"] = "UNKNOWN_RETRY"
+            self.machine.phase = "UNKNOWN_RETRY"
+            self.next_at = time.time() + 3
         finally:
             self.busy = False
