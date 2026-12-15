@@ -9,7 +9,7 @@ import pytesseract
 from tracker.models import Reading
 
 MIN_CONF = 0.6
-for path in (r"C:\\Program Files\\Tesseract-OCR\\tesseract.exe",):
+for path in ("C:/Program Files/Tesseract-OCR/tesseract.exe",):
     if os.path.exists(path):
         pytesseract.pytesseract.tesseract_cmd = path
 
