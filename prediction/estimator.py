@@ -1,6 +1,7 @@
 """Match-completion estimates by score-progression simulation."""
 import random
 
+from debug_log import event
 from tracker.models import State
 
 
@@ -11,7 +12,6 @@ class Rule:
     def done(self, a, b):
         if not self.overtime:
             return max(a, b) >= self.target
-
         if min(a, b) < self.target - 1:
             return max(a, b) >= self.target
         return abs(a - b) >= 2
@@ -38,12 +38,16 @@ def first_round(state, timer, mode, duration_model, rng):
 
 def estimate(mode, a, b, state, timer, confidence, duration_model, runs=300):
     rule = RULES.get(mode, RULES["DEFAULT"])
+    event("prediction", "calculation_started", mode=mode, score=[a, b],
+          state=state.name, round_timer=timer, input_confidence=confidence, runs=runs)
 
-    # If the scoreboard already satisfies the mode's terminal condition,
-    # the model must not simulate an extra round.
     if rule.done(a, b):
-        return {"p10": 0, "p50": 0, "p90": 0, "ot": 0.0,
-                "confidence": confidence, "level": "high" if confidence >= 0.8 else "medium"}
+        result = {"p10": 0, "p50": 0, "p90": 0, "ot": 0.0,
+                  "confidence": confidence,
+                  "level": "high" if confidence >= 0.8 else "medium"}
+        event("prediction", "terminal_score_detected", mode=mode,
+              score=[a, b], result=result)
+        return result
 
     rng = random.Random()
     totals, overtime = [], 0
@@ -74,7 +78,7 @@ def estimate(mode, a, b, state, timer, confidence, duration_model, runs=300):
 
     totals.sort()
     score_confidence = confidence * (0.6 if mode == "DEFAULT" else 1.0)
-    return {
+    result = {
         "p10": int(totals[runs // 10]),
         "p50": int(totals[runs // 2]),
         "p90": int(totals[runs * 9 // 10]),
@@ -83,24 +87,32 @@ def estimate(mode, a, b, state, timer, confidence, duration_model, runs=300):
         "level": "high" if score_confidence >= 0.8 else
                  "medium" if score_confidence >= 0.6 else "low"
     }
+    event("prediction", "calculation_finished", mode=mode, score=[a, b],
+          result=result)
+    return result
 
 
 def interval_for(state, score, rule, estimate_result, settings):
     if state in (State.LOBBY, State.QUEUE, State.MATCH_FOUND,
-                 State.LOADING, State.MATCH_END, State.POST_MATCH):
-        return settings["iv_verify"]
-    if state in (State.UNKNOWN, State.OVERTIME):
-        return settings["iv_final"]
-    if not score:
-        return settings["iv_near"]
+                 State.LOADING, State.MATCH_END, State.POST_MATCH,
+                 State.VANGUARD_ERROR):
+        interval = settings["iv_verify"]
+    elif state in (State.UNKNOWN, State.OVERTIME):
+        interval = settings["iv_final"]
+    elif not score:
+        interval = settings["iv_near"]
+    else:
+        rounds_left = rule.target - max(score)
+        interval = (settings["iv_final"] if rounds_left <= 1 else
+                    settings["iv_near"] if rounds_left <= 3 else
+                    settings["iv_normal"])
+        if estimate_result:
+            if estimate_result["p50"] < 90:
+                interval = min(interval, settings["iv_final"])
+            elif estimate_result["p50"] < 300:
+                interval = min(interval, settings["iv_near"])
 
-    rounds_left = rule.target - max(score)
-    base = (settings["iv_final"] if rounds_left <= 1 else
-            settings["iv_near"] if rounds_left <= 3 else
-            settings["iv_normal"])
-    if estimate_result:
-        if estimate_result["p50"] < 90:
-            base = min(base, settings["iv_final"])
-        elif estimate_result["p50"] < 300:
-            base = min(base, settings["iv_near"])
-    return base
+    event("scheduler", "interval_selected", state=state.name,
+          score=score, interval_seconds=interval,
+          prediction_p50=estimate_result.get("p50") if estimate_result else None)
+    return interval
