@@ -1,0 +1,65 @@
+"""SQLite storage for settings and session history."""
+import os
+import sqlite3
+from pathlib import Path
+
+DEFAULTS = {"limit_minutes": 240, "monitoring": 1, "notifications": 1,
+            "sound": 1, "repeat_minutes": 15, "auto_close": 1,
+            "countdown_seconds": 30, "startup": 0, "iv_normal": 60, "iv_near": 15,
+            "iv_final": 5, "iv_verify": 3}
+
+
+def default_path():
+    root = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+    return root / "ValorantSessionMonitor" / "data.db"
+
+
+class Storage:
+    def __init__(self, path=None):
+        path = Path(path or default_path())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS sessions(pid INTEGER, started REAL, "
+                            "last_seen REAL, ended REAL, PRIMARY KEY(pid, started))")
+        self._extra()
+
+    def _extra(self):
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS observations(ts REAL, state TEXT, conf REAL, "
+                            "score TEXT, timer INTEGER, health INTEGER, credits INTEGER, p50 INTEGER)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS shutdowns(ts REAL, pid INTEGER, reason TEXT, result TEXT)")
+
+    def observe(self, state, conf, score, timer, health, credits, p50):
+        with self.db:
+            self.db.execute("INSERT INTO observations VALUES(strftime('%s','now'), ?, ?, ?, ?, ?, ?, ?)",
+                            (state, conf, score and f"{score[0]}-{score[1]}", timer, health, credits, p50))
+
+    def log_shutdown(self, pid, reason, result):
+        with self.db:
+            self.db.execute("INSERT INTO shutdowns VALUES(strftime('%s','now'), ?, ?, ?)", (pid, reason, result))
+
+    def settings(self):
+        return {**DEFAULTS, **dict(self.db.execute("SELECT key, value FROM settings"))}
+
+    def save(self, values):
+        with self.db:
+            self.db.executemany("REPLACE INTO settings VALUES(?, ?)", values.items())
+
+    def touch(self, pid, started, now):
+        """Record that a game process is running and close any other open session."""
+        with self.db:
+            self.db.execute("UPDATE sessions SET ended=last_seen WHERE ended IS NULL "
+                            "AND NOT (pid=? AND started=?)", (pid, started))
+            self.db.execute("INSERT OR IGNORE INTO sessions VALUES(?, ?, ?, NULL)", (pid, started, now))
+            self.db.execute("UPDATE sessions SET last_seen=?, ended=NULL WHERE pid=? AND started=?",
+                            (now, pid, started))
+
+    def close_open(self):
+        with self.db:
+            self.db.execute("UPDATE sessions SET ended=last_seen WHERE ended IS NULL")
+
+    def history(self, count=50):
+        return self.db.execute("SELECT started, COALESCE(ended, last_seen), ended FROM sessions "
+                               "ORDER BY started DESC LIMIT ?", (count,)).fetchall()
