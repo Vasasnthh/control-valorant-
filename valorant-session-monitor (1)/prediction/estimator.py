@@ -9,14 +9,21 @@ class Rule:
         self.target, self.overtime = target, overtime
 
     def done(self, a, b):
-        top = max(a, b)
         if not self.overtime:
-            return top >= self.target
-        return (top >= self.target and abs(a - b) >= 2) or a + b >= 2 * self.target + 4
+            return max(a, b) >= self.target
+
+        # Regulation can end as soon as a team reaches the target while
+        # the opponent is still below target - 1 (for example, 13-11).
+        # Once both teams have reached the overtime threshold, the winner
+        # must lead by two. A tied 15-15 or 16-16 score is not a final.
+        if min(a, b) < self.target - 1:
+            return max(a, b) >= self.target
+        return abs(a - b) >= 2
 
 
-RULES = {"COMPETITIVE": Rule(13, True), "UNRATED": Rule(13, False), "SWIFTPLAY": Rule(5, False),
-         "SPIKE RUSH": Rule(4, False), "DEFAULT": Rule(13, False)}
+RULES = {"COMPETITIVE": Rule(13, True), "UNRATED": Rule(13, False),
+         "SWIFTPLAY": Rule(5, False), "SPIKE RUSH": Rule(4, False),
+         "DEFAULT": Rule(13, False)}
 
 
 def first_round(state, timer, mode, dur, rng):
@@ -27,36 +34,68 @@ def first_round(state, timer, mode, dur, rng):
         return timer + transition
     if state == State.ROUND_END:
         return transition
-    return sum(dur.draw(k, mode, rng) for k in ("buy", "active", "transition"))
+    return sum(dur.draw(kind, mode, rng)
+               for kind in ("buy", "active", "transition"))
 
 
-def estimate(mode, a, b, state, timer, conf, dur, runs=300):
-    rule, rng, totals, overtime = RULES.get(mode, RULES["DEFAULT"]), random.Random(), [], 0
+def estimate(mode, a, b, state, timer, confidence, duration_model, runs=300):
+    rule = RULES.get(mode, RULES["DEFAULT"])
+    rng = random.Random()
+    totals, overtime = [], 0
+
     for _ in range(runs):
-        t = first_round(state, timer, mode, dur, rng)
-        x, y = (a + 1, b) if rng.random() < 0.5 else (a, b + 1)
-        went = rule.overtime and min(x, y) >= rule.target - 1
+        remaining = first_round(state, timer, mode, duration_model, rng)
+        if rng.random() < 0.5:
+            x, y = a + 1, b
+        else:
+            x, y = a, b + 1
+
+        entered_overtime = rule.overtime and min(x, y) >= rule.target - 1
         while not rule.done(x, y):
-            t += sum(dur.draw(k, mode, rng) for k in ("buy", "active", "transition"))
-            x, y = (x + 1, y) if rng.random() < 0.5 else (x, y + 1)
-            went = went or (rule.overtime and min(x, y) >= rule.target - 1)
-        totals.append(t)
-        overtime += went
+            remaining += sum(
+                duration_model.draw(kind, mode, rng)
+                for kind in ("buy", "active", "transition")
+            )
+            if rng.random() < 0.5:
+                x += 1
+            else:
+                y += 1
+            entered_overtime = entered_overtime or (
+                rule.overtime and min(x, y) >= rule.target - 1
+            )
+
+        totals.append(remaining)
+        overtime += bool(entered_overtime)
+
     totals.sort()
-    c = conf * (0.6 if mode == "DEFAULT" else 1.0)
-    return {"p10": int(totals[runs // 10]), "p50": int(totals[runs // 2]), "p90": int(totals[runs * 9 // 10]),
-            "ot": overtime / runs, "confidence": c, "level": "high" if c >= 0.8 else "medium" if c >= 0.6 else "low"}
+    score_confidence = confidence * (0.6 if mode == "DEFAULT" else 1.0)
+    return {
+        "p10": int(totals[runs // 10]),
+        "p50": int(totals[runs // 2]),
+        "p90": int(totals[runs * 9 // 10]),
+        "ot": overtime / runs,
+        "confidence": score_confidence,
+        "level": "high" if score_confidence >= 0.8 else
+                 "medium" if score_confidence >= 0.6 else "low"
+    }
 
 
-def interval_for(state, score, rule, est, s):
-    if state in (State.LOBBY, State.QUEUE, State.MATCH_FOUND, State.LOADING, State.MATCH_END, State.POST_MATCH):
-        return s["iv_verify"]
+def interval_for(state, score, rule, estimate_result, settings):
+    if state in (State.LOBBY, State.QUEUE, State.MATCH_FOUND,
+                 State.LOADING, State.MATCH_END, State.POST_MATCH):
+        return settings["iv_verify"]
     if state in (State.UNKNOWN, State.OVERTIME):
-        return s["iv_final"]
+        return settings["iv_final"]
     if not score:
-        return s["iv_near"]
-    left = rule.target - max(score)
-    base = s["iv_final"] if left <= 1 else s["iv_near"] if left <= 3 else s["iv_normal"]
-    if est:
-        base = min(base, s["iv_final"] if est["p50"] < 90 else s["iv_near"] if est["p50"] < 300 else base)
+        return settings["iv_near"]
+
+    rounds_left = rule.target - max(score)
+    base = (settings["iv_final"] if rounds_left <= 1 else
+            settings["iv_near"] if rounds_left <= 3 else
+            settings["iv_normal"])
+    if estimate_result:
+        if estimate_result["p50"] < 90:
+            base = min(base, settings["iv_final"])
+        elif estimate_result["p50"] < 300:
+            base = min(base, settings["iv_near"])
     return base
